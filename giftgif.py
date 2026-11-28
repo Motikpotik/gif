@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.6.6
+# version: 1.7.0
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,13 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.7.0: мозаика приходит готовым сообщением. Бот берёт document_id
+# кусков из набора и присылает их одним сообщением — только эмодзи и
+# переводы строк. Собирать вручную больше не нужно: пробел между
+# эмодзи клиент рисует своей шириной, и от него картинка разваливается
+# на столбцы; любой текст рядом включает text mode с другими зазорами.
+# Мозаика уходит только из полного набора: из части кусков она была бы
+# обрезанной.
 # 1.6.6: превью без тёмной рамки — её принимали за дефект. Картинка
 # идёт во всю ширину, мозаика 800×800 без полей.
 # 1.6.5: полосы по сетке кусков убраны в самом превью. Оно уходило как
@@ -241,7 +248,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.6.6"
+MODULE_VERSION = "1.7.0"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -2240,6 +2247,55 @@ def slice_picture(sheet: Image.Image, folder: str,
     return paths
 
 
+def _mosaic_text(ids: list, cols: int) -> str:
+    """Мозаика одним сообщением: ряды через перевод строки, без пробелов.
+
+    Пробел между эмодзи — это отдельный символ в тексте: клиент рисует его
+    своей шириной, и картинка разваливается на столбцы. Поэтому между
+    кусками не должно быть ничего, кроме границы ряда.
+    """
+    rows = []
+    for start in range(0, len(ids), max(1, cols)):
+        rows.append("".join(
+            '<emoji document_id="%s">%s</emoji>' % (did, EMOJI_EMOJI)
+            for did in ids[start:start + max(1, cols)]))
+    return "\n".join(rows)
+
+
+def _sticker_doc_id(item: dict) -> str:
+    """document_id куска из ответа Bot API.
+
+    У custom_emoji в ответе лежит file_id документа; сервер принимает его в
+    <emoji document_id=…>. Если поля нет, пустая строка — тогда мозаику
+    соберём только из тех кусков, что нашлись.
+    """
+    for key in ("custom_emoji_id", "file_unique_id", "file_id"):
+        value = item.get(key)
+        if value:
+            return str(value)
+    nested = item.get("custom_emoji") or {}
+    if isinstance(nested, dict):
+        for key in ("custom_emoji_id", "id"):
+            value = nested.get(key)
+            if value:
+                return str(value)
+    return ""
+
+
+def _mosaic_ids(stickers: list) -> list:
+    """document_id кусков в порядке нарезки, по id из ответа Telegram.
+
+    createNewStickerSet возвращает набор, но не всегда с file_id у каждого
+    стикера, поэтому добираем через getStickerSet — порядок там совпадает
+    с порядком добавления.
+    """
+    ids = []
+    for _ref, _blob, doc_id in stickers:
+        if doc_id:
+            ids.append(str(doc_id))
+    return ids
+
+
 def _preview_seams(canvas: Image.Image, cols: int, rows: int, gap: int) -> int:
     """Сколько стыков испорчено: полоса или просвет на границе кусков.
 
@@ -3171,7 +3227,7 @@ class GiftGif(loader.Module):
                             blob = handle.read()
                         GiftGif._check_sticker(
                             blob, "%s, кусок %d/%d" % (ref, part, len(pieces)))
-                        stickers.append((ref, blob))
+                        stickers.append((ref, blob, ""))
                     built.append((ref, pieces, folder, cols, rows))
                 except Exception as exc:               # noqa: BLE001
                     failures.append(f"{esc(ref)}: {esc(exc)}")
@@ -3212,7 +3268,7 @@ class GiftGif(loader.Module):
         def push(batch: list, first: bool) -> None:
             """Одна пачка: первый вызов создаёт набор, дальше только добавить."""
             files, items = {}, []
-            for index, (_ref, blob) in enumerate(batch):
+            for index, (_ref, blob, _did) in enumerate(batch):
                 key = "sticker%d" % index
                 files[key] = ("sticker%d.webp" % index, blob)
                 items.append({"sticker": "attach://" + key,
@@ -3243,7 +3299,7 @@ class GiftGif(loader.Module):
         try:
             await asyncio.get_running_loop().run_in_executor(
                 None, lambda: push(first, True))
-            made = [ref for ref, _blob in first]
+            made = [ref for ref, _blob, _did in first]
         except Exception as exc:                       # noqa: BLE001
             # имя могло остаться за нами после частичного создания: пробуем
             # ещё раз с новым хвостом, прежде чем сдаваться
@@ -3253,7 +3309,7 @@ class GiftGif(loader.Module):
                 short_name = short_name2
                 await asyncio.get_running_loop().run_in_executor(
                     None, lambda: push(first, True))
-                made = [ref for ref, _blob in first]
+                made = [ref for ref, _blob, _did in first]
             except Exception as exc2:                  # noqa: BLE001
                 text = str(exc2)
                 if "USER_IS_BOT" in text:
@@ -3291,7 +3347,7 @@ class GiftGif(loader.Module):
             try:
                 await asyncio.get_running_loop().run_in_executor(
                     None, lambda b=batch: push(b, False))
-                made.extend(ref for ref, _blob in batch)
+                made.extend(ref for ref, _blob, _did in batch)
                 packs += 1
             except Exception as exc:                   # noqa: BLE001
                 # одна неудачная пачка не должна обнулять весь набор
@@ -3299,6 +3355,25 @@ class GiftGif(loader.Module):
                                 % (number, len(batch), esc(exc)))
 
         await self._drop(message)
+        # Собранная мозаика: куски уже в наборе, и Telegram знает их
+        # document_id. Присылаем готовое сообщение, чтобы не собирать вручную
+        # и не тащить в него пробелы — из-за них картинка и разваливается
+        # на столбцы.
+        mosaic = ""
+        if not quiet and len(made) > 1:
+            try:
+                doc_ids = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: GiftGif._set_document_ids(
+                        token, short_name))
+                # Только полный набор: из части кусков мозаика выйдет
+                # обрезанной, и это будет выглядеть хуже, чем без неё.
+                if len(doc_ids) == len(made):
+                    mosaic = _mosaic_text(doc_ids, cols)
+                else:
+                    logger.warning("gif: в наборе %d кусков, а id пришло %d",
+                                   len(made), len(doc_ids))
+            except Exception as exc:                   # noqa: BLE001
+                logger.warning("gif: мозаика не собралась: %s", exc)
         # Отчёт: что именно произошло. Раньше при сбое посреди загрузки
         # команда молчала, и понять причину было нельзя.
         took = time.time() - started
@@ -3340,6 +3415,12 @@ class GiftGif(loader.Module):
                     shutil.rmtree(folder, ignore_errors=True)
             return short_name
         await self._emoji_send(message, preview, emoji(caption))
+        if mosaic:
+            # Отдельным сообщением и без единого своего слова: любой текст
+            # рядом переводит сообщение в text mode, и тогда клиент сам
+            # добавляет зазоры между эмодзи — ровно те полосы, что видно на
+            # скриншотах. Так что подпись сюда не добавляем намеренно.
+            await self._emoji_mosaic(message, mosaic)
         with contextlib.suppress(Exception):
             shutil.rmtree(os.path.dirname(preview), ignore_errors=True)
         for _ref, _paths, folder, _c, _r in built:
@@ -3933,6 +4014,21 @@ class GiftGif(loader.Module):
         return result["result"]
 
     @staticmethod
+    def _set_document_ids(token: str, name: str) -> list:
+        """document_id кусков набора, в порядке добавления.
+
+        Порядок stickers в getStickerSet совпадает с порядком загрузки, а
+        именно по нему нарезана карточка: перепутать ряды нельзя.
+        """
+        result = GiftGif.api_sync(token, "getStickerSet", {"name": name})
+        ids = []
+        for item in (result.get("stickers") or []):
+            doc_id = _sticker_doc_id(item)
+            if doc_id:
+                ids.append(doc_id)
+        return ids
+
+    @staticmethod
     def emoji_short_name(slug: str, username: str = "") -> str:
         """Имя набора по правилам Bot API: gift_<slug>_<хвост>_by_<бот>.
 
@@ -4051,6 +4147,24 @@ class GiftGif(loader.Module):
             return target, skipped
 
         return await asyncio.get_running_loop().run_in_executor(None, work)
+
+    async def _emoji_mosaic(self, message, text: str) -> None:
+        """Мозаика одним сообщением: только эмодзи и переводы строк.
+
+        Ни подписи, ни пробелов: сообщение должно остаться «big emoji»,
+        иначе клиент раскладывает куски как текст со своими зазорами.
+        """
+        try:
+            await message.client.send_message(
+                message.chat_id, text, parse_mode="html",
+                link_preview=False)
+            return
+        except Exception:                              # noqa: BLE001
+            logger.exception("gif: мозаика не ушла с parse_mode — без него")
+        try:
+            await message.client.send_message(message.chat_id, text)
+        except Exception:                              # noqa: BLE001
+            logger.exception("gif: мозаика не ушла совсем")
 
     async def _emoji_send(self, message, path: str, caption: str) -> None:
         """Превью уходит документом, без сжатия Telegram.
