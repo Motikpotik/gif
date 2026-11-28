@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.7.0
+# version: 1.7.1
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,12 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.7.1: премиум-эмодзи наконец отображаются. Тег был <emoji
+# document_id=…> — Bot API его знает, а Telethon (на нём Hikka) разбирает
+# только <tg-emoji emoji-id=…>. Старый тег парсился молча, без ошибки,
+# просто выбрасывая сущность: на месте каждой иконки приходил обычный
+# символ. Теперь и мозаика, и все иконки в сообщениях — настоящие
+# премиум-эмодзи.
 # 1.7.0: мозаика приходит готовым сообщением. Бот берёт document_id
 # кусков из набора и присылает их одним сообщением — только эмодзи и
 # переводы строк. Собирать вручную больше не нужно: пробел между
@@ -248,7 +254,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.7.0"
+MODULE_VERSION = "1.7.1"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -1072,9 +1078,16 @@ PREMIUM = {
 
 
 def _emoji(name: str) -> str:
-    """{glyph} из набора премиум-эмодзи, иначе обычный символ."""
+    """{glyph} из набора премиум-эмодзи, иначе обычный символ.
+
+    Тег — официальный <tg-emoji emoji-id=…>. Раньше здесь стоял
+    `<emoji document_id=…>`: Bot API такой тег знает, а Telethon (на нём
+    Hikka) разбирает только tg-emoji. Из-за этого сущность custom_emoji не
+    создавалась вовсе, и на месте каждого премиум-эмодзи приходил обычный
+    символ — то есть весь набор иконок не показывался никогда.
+    """
     did, glyph = PREMIUM.get(name, ("", "•"))
-    return f'<emoji document_id={did}>{glyph}</emoji>' if did else glyph
+    return f'<tg-emoji emoji-id="{did}">{glyph}</tg-emoji>' if did else glyph
 
 
 def emoji(text: str) -> str:
@@ -2250,6 +2263,11 @@ def slice_picture(sheet: Image.Image, folder: str,
 def _mosaic_text(ids: list, cols: int) -> str:
     """Мозаика одним сообщением: ряды через перевод строки, без пробелов.
 
+    Тег именно <tg-emoji emoji-id=…>: его понимает и Bot API, и Telethon.
+    `<emoji document_id=…>` в клиенте Hikka не разбирается — сущность
+    custom_emoji не создаётся, и на месте куска остаётся обычный эмодзи,
+    то есть мозаика рассыпается на символы.
+
     Пробел между эмодзи — это отдельный символ в тексте: клиент рисует его
     своей шириной, и картинка разваливается на столбцы. Поэтому между
     кусками не должно быть ничего, кроме границы ряда.
@@ -2257,7 +2275,7 @@ def _mosaic_text(ids: list, cols: int) -> str:
     rows = []
     for start in range(0, len(ids), max(1, cols)):
         rows.append("".join(
-            '<emoji document_id="%s">%s</emoji>' % (did, EMOJI_EMOJI)
+            '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (did, EMOJI_EMOJI)
             for did in ids[start:start + max(1, cols)]))
     return "\n".join(rows)
 
@@ -2678,7 +2696,10 @@ class GiftGif(loader.Module):
             # Повтор без parse_mode: Telegram покажет премиум-эмодзи по
             # document_id. Раньше здесь срезались ВСЕ теги — оставался пустой
             # 🛡/◻️ вместо иконки, потому что глифа внутри тега нет.
-            plain = re.sub(r"<emoji document_id=\d+>([^<]*)</emoji>", r"\1", text)
+            plain = re.sub(r"<tg-emoji emoji-id=\"?\d+\"?>([^<]*)</tg-emoji>",
+                           r"\1", text)
+            plain = re.sub(r"<emoji document_id=\"?\d+\"?>([^<]*)</emoji>",
+                           r"\1", plain)
             plain = re.sub(r"<[^>]+>", "", plain)
             await utils.answer(message, plain)
 
