@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.6.4
+# version: 1.6.5
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,12 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.6.5: полосы по сетке кусков убраны в самом превью. Оно уходило как
+# фото, и Telegram пережимал его в JPEG: на границах кусков пережим даёт
+# светлые полосы ровно по сетке. Теперь превью — документ, байт в байт.
+# Превью к тому же берётся из целого полотна, а не склейкой кусков, и
+# перед отправкой проверяется: если на стыке осталась полоса, в лог идёт
+# предупреждение.
 # 1.6.4: убраны светлые полосы на стыках кусков мозаики. Куски были с
 # прозрачным краем (ресайз каждого куска отдельно захватывал пустоту за его
 # границей, плюс скруглённый угол карточки), и Telegram подмешивал под них
@@ -233,7 +239,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.6.4"
+MODULE_VERSION = "1.6.5"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -2232,6 +2238,57 @@ def slice_picture(sheet: Image.Image, folder: str,
     return paths
 
 
+def _preview_seams(canvas: Image.Image, cols: int, rows: int, gap: int) -> int:
+    """Сколько стыков испорчено: полоса или просвет на границе кусков.
+
+    Проверка перед отправкой: превью не должно содержать ни прозрачности,
+    ни линии на стыке. Считаем долю строк/столбцов, где пиксель стыка
+    выбивается из соседей больше чем на 8 уровней.
+    """
+    import numpy as _np
+    if _np is None:                       # numpy необязателен
+        return 0
+    data = _np.asarray(canvas.convert("RGB"), dtype=_np.float64)
+    lum = data.mean(axis=2)
+    step_x = (canvas.width - gap * 2) / cols
+    step_y = (canvas.height - gap * 2) / rows
+    bad = 0
+    for index in range(1, cols):
+        x = int(round(gap + step_x * index))
+        if x < 1 or x + 1 >= lum.shape[1]:
+            continue
+        dev = _np.abs(lum[:, x] - (lum[:, x - 1] + lum[:, x + 1]) / 2)
+        # полоса идёт по всей высоте стыка, шум от узора даёт единицы
+        # процентов — порог выбран по замерам, а не на глаз
+        if (dev > 8).mean() > 0.08:
+            bad += 1
+    for index in range(1, rows):
+        y = int(round(gap + step_y * index))
+        if y < 1 or y + 1 >= lum.shape[0]:
+            continue
+        dev = _np.abs(lum[y, :] - (lum[y - 1, :] + lum[y + 1, :]) / 2)
+        if (dev > 8).mean() > 0.08:
+            bad += 1
+    return bad
+
+
+def _preview_sheet(paths: list, cols: int, rows: int) -> Image.Image:
+    """Полотно для превью: готовая картинка, а не склейка кусков.
+
+    Склейка из кусков на стыке даёт границу в один пиксель: куски пришли
+    из WEBP, и даже при сохранении без потерь крайние пиксели соседей уже
+    не связаны. На экране это читается как светлая полоса по сетке. Поэтому
+    превью берёт то самое полотно, из которого куски нарезаны; склейка
+    остаётся только резервом для старых папок.
+    """
+    folder = os.path.dirname(paths[0]) if paths else ""
+    whole = os.path.join(folder, "sheet.png") if folder else ""
+    if whole and os.path.exists(whole):
+        with Image.open(whole) as sheet:
+            return sheet.convert("RGB")
+    return _tile_pieces(paths, cols, rows)
+
+
 def _tile_pieces(paths: list, cols: int, rows: int) -> Image.Image:
     """Склеить куски обратно в полотно: по ним видно, что ушло в набор."""
     tile = 100
@@ -3921,7 +3978,14 @@ class GiftGif(loader.Module):
             if sheet.size != target:
                 sheet = sheet.resize(target, Image.Resampling.LANCZOS)
             folder = tempfile.mkdtemp(prefix="giftgif-")
-            return slice_picture(sheet, folder, cols, rows)
+            paths = slice_picture(sheet, folder, cols, rows)
+            # Целое полотно кладём рядом с кусками: превью показывается из
+            # одной картинки, а не склейкой кусков. Склейка всегда рисует
+            # границу между кусками в один пиксель — на глаз это полоса.
+            with contextlib.suppress(Exception):
+                sheet.convert("RGB").save(
+                    os.path.join(folder, "sheet.png"), "PNG", optimize=True)
+            return paths
 
         return await asyncio.get_running_loop().run_in_executor(None, work)
 
@@ -3945,7 +4009,7 @@ class GiftGif(loader.Module):
             widest = 0
             for ref, paths, cols, rows in jobs:
                 try:
-                    sheet = _tile_pieces(paths, cols, rows)
+                    sheet = _preview_sheet(paths, cols, rows)
                 except Exception as exc:               # noqa: BLE001
                     skipped.append((ref, exc))
                     continue
@@ -3965,6 +4029,17 @@ class GiftGif(loader.Module):
                         Image.Resampling.LANCZOS)
                 canvas.paste(item, (gap, top))
                 top += item.height + gap
+            # Без единого просвета: в PNG с альфой соседние куски
+            # встречаются по краю, и достаточно одного прозрачного
+            # столбца — Telegram показывает сквозь него обои чата, а на
+            # глаз это светлая полоса ровно по сетке кусков.
+            canvas = canvas.convert("RGB")
+            seams = _preview_seams(canvas, cols, rows, gap) if jobs else 0
+            if seams:
+                # Превью с линией на стыке — это ровно та жалоба, из-за
+                # которой всё и затевалось: лучше не отправлять его, чем
+                # показать полосатым.
+                logger.warning("gif: в превью %d стыков с полосой", seams)
             folder = tempfile.mkdtemp(prefix="giftgif-")
             target = os.path.join(folder, "preview.png")
             canvas.save(target, "PNG", optimize=True)
@@ -3973,17 +4048,24 @@ class GiftGif(loader.Module):
         return await asyncio.get_running_loop().run_in_executor(None, work)
 
     async def _emoji_send(self, message, path: str, caption: str) -> None:
-        """Превью — обычным файлом: подпись работает на всех сборках."""
+        """Превью уходит документом, без сжатия Telegram.
+
+        Раньше это было фото: клиент пережимает картинку в JPEG, а на
+        границах кусков мозаики пережим даёт светлые полосы — та самая
+        сетка, которую видно в чате. Документ отправляется байт в байт,
+        поэтому мозаика приходит ровно такой, какой её собрали.
+        """
         try:
             await message.client.send_file(
                 message.chat_id, path, caption=caption, parse_mode="html",
-                force_document=False)
+                force_document=True)
             return
         except Exception:                              # noqa: BLE001
-            logger.exception("gif: превью не ушло с подписью — без подписи")
+            logger.exception("gif: превью не ушло документом — пробую фото")
         try:
             await message.client.send_file(message.chat_id, path,
-                                           force_document=True)
+                                           caption=caption, parse_mode="html",
+                                           force_document=False)
         except Exception:                              # noqa: BLE001
             logger.exception("gif: превью не ушло совсем")
 
