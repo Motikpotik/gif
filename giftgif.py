@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.7.1
+# version: 1.7.2
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,10 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.7.2: в справке и README — про ширину сетки. Сообщение без текста
+# клиент рисует как big emoji, и ряд шире экрана переносится: картинка
+# разъезжается. Лечится уменьшением сетки (emoji_grid: 6x6 или 4x4),
+# а не добавлением текста — текст включает режим со своими зазорами.
 # 1.7.1: премиум-эмодзи наконец отображаются. Тег был <emoji
 # document_id=…> — Bot API его знает, а Telethon (на нём Hikka) разбирает
 # только <tg-emoji emoji-id=…>. Старый тег парсился молча, без ошибки,
@@ -254,7 +258,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.7.1"
+MODULE_VERSION = "1.7.2"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -2545,10 +2549,16 @@ GIFHELP_TEXT = """
 {star:} <b>Премиум-эмодзи из подарка</b>
 <code>.giftemoji</code> — реплаем на подарок
 <code>.giftemoji t.me/nft/gingercookie-89402</code> — ссылкой
-<blockquote>Набор <b>custom_emoji</b> на боте: стикеры 512×512, всегда под 🎁,
-до 120 в наборе, плюс итоговая картинка. Нужен токен бота:
-<code>bot_token</code> в <code>.cfg GiftGif</code> или бот, привязанный
-к Hikka. Готовый набор открывается ссылкой <code>t.me/addemoji/…</code></blockquote>
+<blockquote>Набор <b>custom_emoji</b> на боте: статичные куски 100×100, всегда
+под 🎁, до 120 в наборе, плюс итоговая картинка и готовая мозаика
+сообщением. Нужен токен бота: <code>bot_token</code> в
+<code>.cfg GiftGif</code> или бот, привязанный к Hikka. Готовый набор
+открывается ссылкой <code>t.me/addemoji/…</code></blockquote>
+<blockquote>Сетка нарезки — <code>emoji_grid</code> в <code>.cfg GiftGif</code>:
+<code>8x8</code> = 64 куска, <code>6x6</code> = 36, <code>4x4</code> = 16.
+Сообщение только из эмодзи клиент рисует крупно, и ряд шире экрана
+переносится — картинка разъезжается. Если так вышло, возьми
+<code>6x6</code> или <code>4x4</code>: ряд станет уже и уместится.</blockquote>
 
 {gear:} <b>Постоянные настройки</b> — <code>.cfg GiftGif</code>
 <code>format</code> — по умолчанию mp4 или gif
@@ -3436,6 +3446,12 @@ class GiftGif(loader.Module):
                     shutil.rmtree(folder, ignore_errors=True)
             return short_name
         await self._emoji_send(message, preview, emoji(caption))
+        if not mosaic and not quiet and len(made) > 1:
+            # Мозаику собрать не удалось: набор при этом рабочий, о нём
+            # сообщать нечего, кроме честного «собери сам».
+            await self.say(message, emoji(
+                "{info:} Мозаику бот собрать не смог — набор рабочий, "
+                "куски можно собрать вручную."))
         if mosaic:
             # Отдельным сообщением и без единого своего слова: любой текст
             # рядом переводит сообщение в text mode, и тогда клиент сам
