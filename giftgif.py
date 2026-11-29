@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.7.2
+# version: 1.7.3
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,12 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.7.3: кусок не выцветает на краю. Перед ужатием до 100 крайние
+# столбец и строка повторяются наружу на пиксель и сразу отрезаются:
+# Ланцош берёт пробы за границей куска, и без этого на краю появлялась
+# кайма из смеси с пустотой — та самая светлая линия по стыкам.
+# Плюс сторож _edge_seams: считает стыки с резким перепадом цвета и
+# пишет в лог, на скольких из них будет видна линия.
 # 1.7.2: в справке и README — про ширину сетки. Сообщение без текста
 # клиент рисует как big emoji, и ряд шире экрана переносится: картинка
 # разъезжается. Лечится уменьшением сетки (emoji_grid: 6x6 или 4x4),
@@ -258,7 +264,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.7.2"
+MODULE_VERSION = "1.7.3"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -2235,6 +2241,30 @@ def card_picture(card: Card, lottie_bytes: bytes, pattern,
     return canvas.convert("RGBA")
 
 
+def _smear_edges(piece: Image.Image) -> Image.Image:
+    """Куском остаётся то же изображение, но без «пустоты» за краем.
+
+    Копируем крайние столбцы и строки наружу на пиксель и тут же
+    возвращаем исходный размер: при ресайзе Ланцош читает эти пиксели
+    вместо прозрачной пустоты, поэтому край не выцветает и не даёт каймы
+    на стыке с соседним куском.
+    """
+    width, height = piece.size
+    if width < 3 or height < 3:
+        return piece
+    mode = "RGBA" if piece.mode == "RGBA" else "RGB"
+    flat = piece.convert(mode)
+    wide = Image.new(mode, (width + 2, height + 2))
+    wide.paste(flat, (1, 1))
+    # столбцы слева и справа
+    wide.paste(flat.crop((0, 0, 1, height)), (0, 1))
+    wide.paste(flat.crop((width - 1, 0, width, height)), (width + 1, 1))
+    # строки сверху и снизу — уже с учётом растянутых углов
+    wide.paste(wide.crop((0, 1, width + 2, 2)), (0, 0))
+    wide.paste(wide.crop((0, height, width + 2, height + 1)), (0, height + 1))
+    return wide.crop((1, 1, width + 1, height + 1))
+
+
 def slice_picture(sheet: Image.Image, folder: str,
                   cols: int = EMOJI_COLS, rows: int = EMOJI_ROWS) -> list:
     """Разрезать картинку на cols × rows кусков и сохранить каждый в WEBP.
@@ -2254,6 +2284,13 @@ def slice_picture(sheet: Image.Image, folder: str,
             left = round(width * col / cols)
             right = round(width * (col + 1) / cols)
             piece = sheet.crop((left, top, right, bottom))
+            # Повторяем крайний столбец и строку в один пиксель наружу и
+            # сразу отрезаем обратно: при ужатии до 100 Ланцош берёт пробы
+            # за границей куска, и без этого на краю появляется кайма из
+            # смеси с «пустотой» — та самая светлая линия по стыкам.
+            # Цвет крайнего пикселя сохраняется в точности, поэтому стык
+            # остаётся продолжением картинки.
+            piece = _smear_edges(piece)
             if piece.size != (EMOJI_SIDE, EMOJI_SIDE):
                 # кусок вырезан из рендера с запасом и ужимается до 100 —
                 # один общий ресайз на кусок, а не растяжение из 64 px
@@ -2262,6 +2299,41 @@ def slice_picture(sheet: Image.Image, folder: str,
             path = os.path.join(folder, "piece-%d-%d" % (row, col))
             paths.append(save_emoji_sticker(piece, path, lossless=True))
     return paths
+
+
+def _edge_seams(sheet: Image.Image, cols: int, rows: int) -> int:
+    """Сколько стыков рвёт картинку: цвет слева и справа не продолжается.
+
+    Клиент рисует каждый кусок отдельной картинкой, и между ними остаётся
+    щель в один пиксель — сквозь неё видно обои чата. Убрать щель из чужого
+    клиента нельзя, зато можно сделать её незаметной: если на стыке цвет
+    меняется плавно, щель читается как продолжение картинки. Хуже всего
+    резкая ступень — она видна как светлая линия.
+
+    Поэтому считаем перепад на стыке и сравниваем с обычным перепадом
+    внутри куска: если стык выделяется в разы, кусок надо пересобрать.
+    """
+    import numpy as _np
+    data = _np.asarray(sheet.convert("RGB"), dtype=_np.float64)
+    step_x = sheet.width / cols
+    step_y = sheet.height / rows
+    inside = _np.abs(_np.diff(data, axis=1)).mean()
+    bad = 0
+    for index in range(1, cols):
+        x = int(round(step_x * index))
+        if not 1 <= x < data.shape[1]:
+            continue
+        jump = _np.abs(data[:, x] - data[:, x - 1]).mean()
+        if inside > 0 and jump > inside * 8:
+            bad += 1
+    for index in range(1, rows):
+        y = int(round(step_y * index))
+        if not 1 <= y < data.shape[0]:
+            continue
+        jump = _np.abs(data[y, :] - data[y - 1, :]).mean()
+        if inside > 0 and jump > inside * 8:
+            bad += 1
+    return bad
 
 
 def _mosaic_text(ids: list, cols: int) -> str:
@@ -4120,6 +4192,14 @@ class GiftGif(loader.Module):
             with contextlib.suppress(Exception):
                 sheet.convert("RGB").save(
                     os.path.join(folder, "sheet.png"), "PNG", optimize=True)
+            with contextlib.suppress(Exception):
+                bad = _edge_seams(sheet, cols, rows)
+                if bad:
+                    # честно в лог: на этих стыках будет видно линию, и
+                    # лечится это только сменой сетки или ракурса карточки
+                    logger.warning(
+                        "gif: %d стыков с резким перепадом цвета из %d — "
+                        "на них будет видна линия", bad, cols + rows - 2)
             return paths
 
         return await asyncio.get_running_loop().run_in_executor(None, work)
