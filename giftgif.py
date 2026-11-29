@@ -1,7 +1,7 @@
 # ◇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━◇
 # meta developer: @n3post
 # scope: Heroku, Hikka
-# version: 1.7.3
+# version: 1.7.4
 # author: n3
 # Description: Подарок Telegram → анимированная карточка GIF или MP4.
 # Собирает ту же карточку, что показывает приложение: градиентный фон,
@@ -18,6 +18,16 @@
 # плитку, нижний ряд включён) — в 1.4.5 низ плитки оставался пустым.
 # 1.4.9: команда .giftest — проверка на трёх печеньках: узор по третям,
 # габарит модели, живая ли анимация, плюс скриншот кадра в чат.
+# 1.7.4: правки по разбору кода.
+# radial_gradient принимает hex, как gradient_image: карточка без
+# <stop stop-color> роняла .gif и .gif сетка (TypeError: str - str).
+# Сторожа стыков больше не падают без numpy: try/except вокруг импорта.
+# save_gif возвращает путь, а не размер файла.
+# Сетка под лимит набора теперь уменьшается по обеим сторонам: раньше
+# на нескольких подарках выходило 8x7 или 10x6, и квадратную карточку
+# ужимало в прямоугольник (аспект до 1.75).
+# Мелочи: дефолт emoji_grid совпадает с конфигом, убран двойной
+# @staticmethod, поправлена опечатка в комментарии.
 # 1.7.3: кусок не выцветает на краю. Перед ужатием до 100 крайние
 # столбец и строка повторяются наружу на пиксель и сразу отрезаются:
 # Ланцош берёт пробы за границей куска, и без этого на краю появлялась
@@ -264,7 +274,7 @@ except Exception:  # pragma: no cover
     loader = utils = None
 
 
-MODULE_VERSION = "1.7.3"
+MODULE_VERSION = "1.7.4"
 
 INT64_MAX = 0x7FFFFFFFFFFFFFFF       # random_id в MTProto — знаковый int64
 
@@ -1015,7 +1025,11 @@ def radial_gradient(rgb: tuple[int, int, int], size: tuple[int, int],
     растягивался бикубиком: при нарезке мозаики это давало на стыках кусков
     видимые ровные полосы — у каждого куска своя ступенька растра.
     """
-    top, bottom = rgb
+    # gradient_image принимает и hex, и кортежи — эта функция должна так же:
+    # иначе карточка без <stop stop-color> роняет .gif и .gif сетка
+    # (TypeError: unsupported operand for -: 'str' and 'str').
+    top, bottom = (hex_rgb(rgb[0]) if isinstance(rgb[0], str) else tuple(rgb[0]),
+                   hex_rgb(rgb[1]) if isinstance(rgb[1], str) else tuple(rgb[1]))
     width, height = size
     # numpy необязателен: без него остаётся старый путь 48×48 + бикубик,
     # иначе модуль падал бы на хостах без numpy
@@ -1956,7 +1970,7 @@ def ffmpeg_bin() -> str:
         ) from exc
 
 
-def save_gif(frames, fps: int, path: str) -> int:
+def save_gif(frames, fps: int, path: str) -> str:
     """Stream paletted frames; cumulative centisecond timing keeps duration.
 
     GIF cannot represent uniform 60 fps; 10/20 ms delays alternate instead.
@@ -1981,7 +1995,7 @@ def save_gif(frames, fps: int, path: str) -> int:
         if not count:
             raise ValueError("нет кадров")
         output.write(b";")
-    return os.path.getsize(path)
+    return path
 
 
 def save_mp4(frames, fps: int, path: str, crf: int = 14,
@@ -2313,7 +2327,11 @@ def _edge_seams(sheet: Image.Image, cols: int, rows: int) -> int:
     Поэтому считаем перепад на стыке и сравниваем с обычным перепадом
     внутри куска: если стык выделяется в разы, кусок надо пересобрать.
     """
-    import numpy as _np
+    try:
+        import numpy as _np
+    except ImportError:
+        # numpy необязателен: без него проверка просто не считается
+        return 0
     data = _np.asarray(sheet.convert("RGB"), dtype=_np.float64)
     step_x = sheet.width / cols
     step_y = sheet.height / rows
@@ -2397,8 +2415,10 @@ def _preview_seams(canvas: Image.Image, cols: int, rows: int, gap: int) -> int:
     ни линии на стыке. Считаем долю строк/столбцов, где пиксель стыка
     выбивается из соседей больше чем на 8 уровней.
     """
-    import numpy as _np
-    if _np is None:                       # numpy необязателен
+    try:
+        import numpy as _np
+    except ImportError:
+        # numpy необязателен: без него проверка просто не считается
         return 0
     data = _np.asarray(canvas.convert("RGB"), dtype=_np.float64)
     lum = data.mean(axis=2)
@@ -3603,22 +3623,24 @@ class GiftGif(loader.Module):
         уменьшается автоматически. Пропорции держим близкими к карточке
         (3:2), чтобы кусок не растягивался.
         """
-        raw = str(self._conf("emoji_grid", "3x2") or "3x2").lower()
+        # дефолт совпадает с ModuleConfig: иначе "3x2" тут никогда не
+        # срабатывал и вводил в заблуждение при чтении кода
+        raw = str(self._conf("emoji_grid", "8x8") or "8x8").lower()
         matched = re.match(r"^\s*(\d{1,2})\s*[xх*]\s*(\d{1,2})\s*$", raw)
         cols = int(matched.group(1)) if matched else 3
         rows = int(matched.group(2)) if matched else 2
         cols = max(1, min(cols, EMOJI_GRID_MAX))
         rows = max(1, min(rows, EMOJI_GRID_MAX))
-        # полотно квадратное, значит и сетка квадратная: кусок 100×100
-        # не должен растягивать картинку
-        cols = rows = min(cols, rows)
+        # Полотно карточки квадратное, значит и сетка должна быть
+        # квадратной: кусок 100×100 не должен растягивать картинку.
+        side = min(cols, rows)
+        # Под лимит набора уменьшаем ОБЕ стороны, а не только ряды. Раньше
+        # на нескольких подарках выходило 8×7 или 10×6: квадратную карточку
+        # ужимало в прямоугольник, круг становился овалом (аспект до 1.75).
         budget = EMOJI_MAX // max(1, count)
-        while cols * rows > budget and (cols > 1 or rows > 1):
-            if cols / max(1, rows) > 1.5:
-                cols -= 1
-            else:
-                rows -= 1
-        return cols, rows
+        while side > 1 and side * side > budget:
+            side -= 1
+        return side, side
 
     def _emoji_title(self, ref: str) -> str:
         """Заголовок набора: название подарка, как в панели эмодзи.
@@ -3659,7 +3681,6 @@ class GiftGif(loader.Module):
                 return candidate
         return 0
 
-    @staticmethod
     @staticmethod
     def _check_sticker(blob: bytes, ref: str = "") -> None:
         """Убедиться, что картинка ровно 100×100 и это WEBP.
@@ -4171,7 +4192,7 @@ class GiftGif(loader.Module):
 
         def work() -> list:
             card, lottie, pattern = load_assets(ref)
-            # Рендерим с запасом над сеткой (8 × 100 × 1.5 = 1225) и режем
+            # Рендерим с запасом над сеткой (8 × 100 × 1.5 = 1200) и режем
             # уже с него. На 512 кусок выходил 64 px и растягивался до 100:
             # контур модели «лестницей», картинка мыльная.
             side = int(cols * EMOJI_SIDE * EMOJI_RENDER)
